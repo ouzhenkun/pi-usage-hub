@@ -25,6 +25,8 @@ pi install npm:pi-usage-hub
 
 Inside the panel, **Tab** switches between Quota and Session. In the Quota view, **↑↓** scrolls when content overflows.
 
+The Session view scans the local session history in the background: the panel renders immediately and the numbers grow as files are read (newest files first, so today/week fill in first), with a `Scanning… n/total` footer while it runs. The result is kept for the whole process, and reopening the panel only re-reads files whose size or mtime changed — usually a few tens of milliseconds. **r** rebuilds it from scratch.
+
 ![pi-usage-hub quota panel](assets/usage-hub-panel.png)
 
 ![pi-usage-hub session panel](assets/usage-hub-session.png)

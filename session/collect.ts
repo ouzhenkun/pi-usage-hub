@@ -1,4 +1,4 @@
-import { readdir, readFile } from "node:fs/promises";
+import { readdir, readFile, stat } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join } from "node:path";
 
@@ -72,16 +72,26 @@ function getSessionsDir(): string {
   return join(agentDir, "sessions");
 }
 
-async function collectSessionFiles(dir: string, files: string[], signal?: AbortSignal): Promise<void> {
+interface SessionFile {
+  path: string;
+  size: number;
+  mtimeMs: number;
+}
+
+async function collectSessionFiles(dir: string, files: SessionFile[]): Promise<void> {
   try {
     const entries = await readdir(dir, { withFileTypes: true });
     for (const entry of entries) {
-      if (signal?.aborted) return;
       const entryPath = join(dir, entry.name);
       if (entry.isDirectory()) {
-        await collectSessionFiles(entryPath, files, signal);
+        await collectSessionFiles(entryPath, files);
       } else if (entry.isFile() && entry.name.endsWith(".jsonl")) {
-        files.push(entryPath);
+        try {
+          const info = await stat(entryPath);
+          files.push({ path: entryPath, size: info.size, mtimeMs: info.mtimeMs });
+        } catch {
+          // The file can vanish between readdir and stat.
+        }
       }
     }
   } catch {
@@ -124,21 +134,16 @@ function periodsFor(timestamp: number, todayMs: number, weekStartMs: number, mon
   return periods;
 }
 
-async function parseSessionFile(
-  filePath: string,
-  seenHashes: Set<string>,
-  signal?: AbortSignal,
-): Promise<{ sessionId: string; messages: SessionMessage[] } | null> {
+async function parseSessionFile(filePath: string): Promise<{ sessionId: string; messages: SessionMessage[] } | null> {
   try {
     const content = await readFile(filePath, "utf8");
-    if (signal?.aborted) return null;
 
     let sessionId = "";
     const messages: SessionMessage[] = [];
     const lines = content.trim().split("\n");
 
     for (let i = 0; i < lines.length; i++) {
-      if (signal?.aborted) return null;
+      // 大文件也要让出事件循环，否则扫描期间按键和渲染都会卡
       if (i % 500 === 0) await new Promise<void>(resolve => setImmediate(resolve));
 
       const line = lines[i]?.trim();
@@ -160,11 +165,6 @@ async function parseSessionFile(
         const cacheWrite = msg.usage.cacheWrite || 0;
         const fallbackTs = entry.timestamp ? new Date(entry.timestamp).getTime() : 0;
         const timestamp = msg.timestamp || (Number.isNaN(fallbackTs) ? 0 : fallbackTs);
-        const totalTokens = input + output + cacheRead + cacheWrite;
-        const hash = `${timestamp}:${totalTokens}`;
-        if (seenHashes.has(hash)) continue;
-        seenHashes.add(hash);
-
         messages.push({
           provider: msg.provider,
           model: msg.model || "unknown",
@@ -212,64 +212,218 @@ function finalizePeriod(period: MutablePeriod): SessionUsagePeriod {
   };
 }
 
-export async function collectSessionUsage(signal?: AbortSignal): Promise<SessionUsageSummary> {
+function periodBoundaries() {
   const startOfToday = new Date();
   startOfToday.setHours(0, 0, 0, 0);
-  const todayMs = startOfToday.getTime();
 
   const startOfWeek = new Date();
   const dayOfWeek = startOfWeek.getDay();
-  const daysSinceMonday = dayOfWeek === 0 ? 6 : dayOfWeek - 1;
-  startOfWeek.setDate(startOfWeek.getDate() - daysSinceMonday);
+  startOfWeek.setDate(startOfWeek.getDate() - (dayOfWeek === 0 ? 6 : dayOfWeek - 1));
   startOfWeek.setHours(0, 0, 0, 0);
-  const weekStartMs = startOfWeek.getTime();
 
   const startOfMonth = new Date();
   startOfMonth.setDate(1);
   startOfMonth.setHours(0, 0, 0, 0);
-  const monthStartMs = startOfMonth.getTime();
 
-  const periods: Record<PeriodName, MutablePeriod> = {
+  return {
+    todayMs: startOfToday.getTime(),
+    weekStartMs: startOfWeek.getTime(),
+    monthStartMs: startOfMonth.getTime(),
+  };
+}
+
+function emptyPeriods(): Record<PeriodName, MutablePeriod> {
+  return {
     today: emptyPeriod(),
     thisWeek: emptyPeriod(),
     thisMonth: emptyPeriod(),
     allTime: emptyPeriod(),
   };
+}
 
-  const files: string[] = [];
-  await collectSessionFiles(getSessionsDir(), files, signal);
-  files.sort();
+function accumulateMessages(
+  periods: Record<PeriodName, MutablePeriod>,
+  sessionId: string,
+  messages: SessionMessage[],
+  seenHashes: Set<string>,
+  boundaries: { todayMs: number; weekStartMs: number; monthStartMs: number },
+): void {
+  for (const message of messages) {
+    const hash = `${message.timestamp}:${message.input + message.output + message.cacheRead + message.cacheWrite}`;
+    if (seenHashes.has(hash)) continue;
+    seenHashes.add(hash);
 
-  const seenHashes = new Set<string>();
-  for (const file of files) {
-    if (signal?.aborted) break;
-    const parsed = await parseSessionFile(file, seenHashes, signal);
-    if (!parsed) continue;
-
-    for (const message of parsed.messages) {
-      for (const periodName of periodsFor(message.timestamp, todayMs, weekStartMs, monthStartMs)) {
-        const period = periods[periodName];
-        let provider = period.providers.get(message.provider);
-        if (!provider) {
-          provider = emptyProvider();
-          period.providers.set(message.provider, provider);
-        }
-        let model = provider.models.get(message.model);
-        if (!model) {
-          model = emptyStats();
-          provider.models.set(message.model, model);
-        }
-        addStats(model, parsed.sessionId, message);
-        addStats(provider, parsed.sessionId, message);
-        addStats(period.totals, parsed.sessionId, message);
+    for (const periodName of periodsFor(message.timestamp, boundaries.todayMs, boundaries.weekStartMs, boundaries.monthStartMs)) {
+      const period = periods[periodName]!;
+      let provider = period.providers.get(message.provider);
+      if (!provider) {
+        provider = emptyProvider();
+        period.providers.set(message.provider, provider);
       }
+      let model = provider.models.get(message.model);
+      if (!model) {
+        model = emptyStats();
+        provider.models.set(message.model, model);
+      }
+      addStats(model, sessionId, message);
+      addStats(provider, sessionId, message);
+      addStats(period.totals, sessionId, message);
     }
   }
+}
 
+function finalizeAll(periods: Record<PeriodName, MutablePeriod>): SessionUsageSummary {
   return {
     today: finalizePeriod(periods.today),
     thisWeek: finalizePeriod(periods.thisWeek),
     thisMonth: finalizePeriod(periods.thisMonth),
     allTime: finalizePeriod(periods.allTime),
   };
+}
+
+export interface SessionUsageProgress {
+  scanned: number;
+  total: number;
+  running: boolean;
+}
+
+interface CachedFile {
+  size: number;
+  mtimeMs: number;
+  sessionId: string;
+  messages: SessionMessage[];
+}
+
+const EMIT_INTERVAL_MS = 120;
+const EMIT_EVERY_FILES = 25;
+
+/**
+ * 渐进式扫描器：逐文件累加，约每 120ms 推一次快照，面板不必等全量扫完才出结果。
+ * 进程内单例，关掉面板不丢结果；再次打开只补扫 size/mtime 变过的文件。
+ */
+export class SessionUsageScanner {
+  private cache = new Map<string, CachedFile>();
+  private summary: SessionUsageSummary | null = null;
+  private error = "";
+  private progress: SessionUsageProgress = { scanned: 0, total: 0, running: false };
+  private listeners = new Set<() => void>();
+  private run: Promise<void> | null = null;
+  private generation = 0;
+
+  getSummary(): SessionUsageSummary | null {
+    return this.summary;
+  }
+
+  getError(): string {
+    return this.error;
+  }
+
+  getProgress(): SessionUsageProgress {
+    return this.progress;
+  }
+
+  subscribe(listener: () => void): () => void {
+    this.listeners.add(listener);
+    return () => {
+      this.listeners.delete(listener);
+    };
+  }
+
+  /** 首次打开面板才开始扫；已有结果时做一次只补差异的刷新 */
+  ensureStarted(): Promise<void> {
+    if (this.run) return this.run;
+    return this.start(this.summary ? "refresh" : "full");
+  }
+
+  /** 丢弃缓存从头扫（面板里按 r） */
+  rescan(): Promise<void> {
+    this.cache.clear();
+    this.summary = null;
+    this.error = "";
+    return this.start("full");
+  }
+
+  private start(mode: "full" | "refresh"): Promise<void> {
+    const generation = ++this.generation;
+    const run = this.execute(generation, mode).finally(() => {
+      if (generation === this.generation) this.run = null;
+    });
+    this.run = run;
+    return run;
+  }
+
+  private emit(): void {
+    for (const listener of [...this.listeners]) listener();
+  }
+
+  private async execute(generation: number, mode: "full" | "refresh"): Promise<void> {
+    const boundaries = periodBoundaries();
+    const files: SessionFile[] = [];
+    try {
+      await collectSessionFiles(getSessionsDir(), files);
+    } catch (error) {
+      this.error = error instanceof Error ? error.message : String(error);
+      this.progress = { ...this.progress, running: false };
+      this.emit();
+      return;
+    }
+    if (generation !== this.generation) return;
+
+    // 新文件先扫：当前会话的 today/week 先准，allTime 随后补齐
+    files.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+    const periods = emptyPeriods();
+    const seenHashes = new Set<string>();
+    const live = new Set<string>();
+    this.progress = { scanned: 0, total: files.length, running: true };
+    this.emit();
+
+    let lastEmit = Date.now();
+    for (const file of files) {
+      if (generation !== this.generation) return;
+      live.add(file.path);
+
+      let cached = this.cache.get(file.path);
+      if (!cached || cached.size !== file.size || cached.mtimeMs !== file.mtimeMs) {
+        const parsed = await parseSessionFile(file.path);
+        if (generation !== this.generation) return;
+        cached = {
+          size: file.size,
+          mtimeMs: file.mtimeMs,
+          sessionId: parsed?.sessionId ?? "",
+          messages: parsed?.messages ?? [],
+        };
+        this.cache.set(file.path, cached);
+      }
+
+      if (cached.sessionId) accumulateMessages(periods, cached.sessionId, cached.messages, seenHashes, boundaries);
+
+      this.progress = { scanned: this.progress.scanned + 1, total: this.progress.total, running: true };
+      if (this.progress.scanned % EMIT_EVERY_FILES === 0 || Date.now() - lastEmit >= EMIT_INTERVAL_MS) {
+        this.summary = finalizeAll(periods);
+        this.emit();
+        lastEmit = Date.now();
+      }
+    }
+
+    if (generation !== this.generation) return;
+    if (mode === "full") {
+      for (const path of this.cache.keys()) {
+        if (!live.has(path)) this.cache.delete(path);
+      }
+    }
+
+    this.summary = finalizeAll(periods);
+    this.progress = { ...this.progress, running: false };
+    this.emit();
+  }
+}
+
+/** 进程级共享：面板反复打开都复用同一份扫描结果 */
+export const sessionUsageScanner = new SessionUsageScanner();
+
+export async function collectSessionUsage(): Promise<SessionUsageSummary> {
+  const scanner = new SessionUsageScanner();
+  await scanner.ensureStarted();
+  return scanner.getSummary()!;
 }

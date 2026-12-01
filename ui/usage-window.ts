@@ -73,6 +73,7 @@ export class UsageWindow {
 
   handleInput(data: string): void {
     if (isCloseKey(data)) {
+      this.session.dispose();
       this.done();
       return;
     }
@@ -171,6 +172,7 @@ export class UsageWindow {
   invalidate(): void {}
 
   dispose(): void {
+    this.session.dispose();
     this.unsubscribeInput?.();
     this.unsubscribeInput = undefined;
   }

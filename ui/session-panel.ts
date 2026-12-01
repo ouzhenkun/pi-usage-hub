@@ -5,7 +5,8 @@
 import type { Theme } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey } from "@earendil-works/pi-tui";
 import {
-  collectSessionUsage,
+  sessionUsageScanner,
+  type SessionUsageScanner,
   type ProviderSessionUsage,
   type SessionUsagePeriod,
   type SessionUsageSummary,
@@ -53,32 +54,27 @@ function statCols(name: string, t: { sessions: number; messages: number; cost: n
 }
 
 export class SessionPanel {
-  private loading = false;
-  private usage: SessionUsageSummary | null = null;
-  private error = "";
-  private load: Promise<void> | null = null;
   private periodIndex = 0;
   private providerIndex = 0;
   private expanded = new Set<string>();
+  private unsubscribe: (() => void) | null = null;
 
-  constructor(private requestRender: () => void) {}
+  constructor(
+    private requestRender: () => void,
+    private scanner: SessionUsageScanner = sessionUsageScanner,
+  ) {
+    // 扫描器边扫边推快照，面板跟着重绘
+    this.unsubscribe = this.scanner.subscribe(() => this.requestRender());
+  }
 
   ensureLoaded(): void {
-    if (this.usage || this.load) return;
-    this.loading = true;
-    this.error = "";
-    this.load = collectSessionUsage()
-      .then(usage => {
-        this.usage = usage;
-      })
-      .catch(err => {
-        this.error = err?.message ?? String(err);
-      })
-      .finally(() => {
-        this.loading = false;
-        this.load = null;
-        this.requestRender();
-      });
+    void this.scanner.ensureStarted();
+  }
+
+  /** Overlay 关闭时调用：pi-tui 不会替组件断订阅 */
+  dispose(): void {
+    this.unsubscribe?.();
+    this.unsubscribe = null;
   }
 
   /** Handle a key. Returns true if the panel consumed it. */
@@ -102,6 +98,13 @@ export class SessionPanel {
       return true;
     }
 
+    // r: rebuild the cache from scratch
+    if (data === "r" || data === "R") {
+      void this.scanner.rescan();
+      this.requestRender();
+      return true;
+    }
+
     // Space/Enter: expand selected provider
     if (matchesKey(data, Key.space) || matchesKey(data, Key.enter)) {
       const name = this.providers()[this.providerIndex]?.provider;
@@ -117,7 +120,8 @@ export class SessionPanel {
   }
 
   private currentPeriod(): SessionUsagePeriod | null {
-    return this.usage ? this.usage[PERIODS[this.periodIndex]!.key] : null;
+    const usage = this.scanner.getSummary();
+    return usage ? usage[PERIODS[this.periodIndex]!.key] : null;
   }
 
   private providers(): ProviderSessionUsage[] {
@@ -126,9 +130,18 @@ export class SessionPanel {
 
   render(theme: Theme, contentWidth?: number): string[] {
     const th = theme;
-    if (this.loading) return [` ${th.fg("muted", "Loading local session usage...")}`];
-    if (this.error) return [` ${th.fg("warning", this.error)}`];
-    if (!this.usage) return [` ${th.fg("muted", "Loading...")}`];
+    const usage = this.scanner.getSummary();
+    const progress = this.scanner.getProgress();
+    const error = this.scanner.getError();
+    const scanning = progress.running;
+    // 还没出第一份快照时才只显示进度；之后边扫边显示已经统计到的数字
+    if (!usage) {
+      if (error) return [` ${th.fg("warning", error)}`];
+      const label = scanning
+        ? `Scanning local session usage… ${progress.scanned}/${progress.total}`
+        : "No local session usage found";
+      return [` ${th.fg("muted", label)}`];
+    }
 
     // Dynamic column widths
     const fixedCols = sesW + msgW + inW + outW + cacheW + tokW + costW; // = 52
@@ -172,13 +185,15 @@ export class SessionPanel {
 
     // ── Period summary (single row) at bottom ──
     const period = PERIODS[this.periodIndex]!;
-    const totals = this.usage[period.key].totals;
+    const totals = usage[period.key].totals;
     lines.push("");
     lines.push(th.fg("borderMuted", " " + "─".repeat(sepWidth)));
     lines.push(th.fg("accent", `   ${statCols("Total:", totals, dynamicNameW)}`));
 
     lines.push("");
-    lines.push(` ${th.fg("dim", `←→ period · ↑↓ provider · Space expand · Tab switch · Esc close`)}`);
+    lines.push(` ${th.fg("dim", scanning
+      ? `Scanning… ${progress.scanned}/${progress.total} · numbers grow as history is read`
+      : "←→ period · ↑↓ provider · Space expand · r rescan · Tab switch · Esc close")}`);
     return lines;
   }
 }
